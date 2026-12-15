@@ -30,7 +30,7 @@ Add to your `pubspec.yaml`:
 ```yaml
 dependencies:
   permissionless_passkeys: ^0.2.0
-  permissionless: ^0.6.0  # Required peer dependency
+  permissionless: ^0.6.1  # Required peer dependency
 ```
 
 Then run:

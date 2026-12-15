@@ -5,6 +5,38 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1] - 2026-12-15
+
+Runtime performance improvements, 100% public API documentation coverage, and
+dependency updates. No breaking changes and no new dependencies.
+
+### Changed
+
+- **Pure-Dart secp256k1 ECDSA signing (~78x–145x faster):** Replaced
+  `web3dart.sign()` in `PrivateKeyOwner` and `Eip7702Authorization.sign` with a
+  self-contained RFC 6979 deterministic signer using a precomputed 4-bit
+  fixed-base table, Jacobian mixed addition, direct `recId` derivation, and
+  EIP-2 low-`s` normalization while preserving byte-for-byte signature parity
+  ([#103](https://github.com/LiorAgnin/permissionless.dart/pull/103)).
+- **Faster Keccak-256, ABI encoding, and UserOperation/EIP-712 hashing
+  (~13x–40x faster):** Added a native 64-bit VM `fastKeccak256` with a JS-safe
+  web fallback, bounded caches in `AbiEncoder`, and binary buffer packing in
+  `message_hash.dart`, `user_operation_hash.dart`, and `erc20.dart`
+  ([#103](https://github.com/LiorAgnin/permissionless.dart/pull/103)).
+- **RPC concurrency, deduplication, and caching:** Parallelized independent RPC
+  and signing calls in `SmartAccountClient` (`prepareUserOperationWithAuth`,
+  `prepareUserOperationV06`), `PublicClient.getFeeData`,
+  `getInstalledModulesOfType`, `prepareUserOperationForErc20Paymaster`, and
+  `SafeSmartAccount` multi-owner signing; deduplicated EIP-7702 `eth_getCode`;
+  and cached `eth_chainId` per `PimlicoClient` instance
+  ([#103](https://github.com/LiorAgnin/permissionless.dart/pull/103)).
+- **Public API dartdoc coverage (100%):** Added missing dartdoc comments on
+  `PermissionlessException` (`PermissionlessException.new`, `message`, and
+  `cause`)
+  ([#104](https://github.com/LiorAgnin/permissionless.dart/pull/104)).
+- Bumped `http` constraint to `^1.7.0`
+  ([#102](https://github.com/LiorAgnin/permissionless.dart/pull/102)).
+
 ## [0.6.0] - 2026-11-06
 
 A structural refactor of the package plus the behaviour fixes it turned up

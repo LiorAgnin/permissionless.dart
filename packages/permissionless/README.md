@@ -56,7 +56,7 @@ Add to your `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  permissionless: ^0.6.0
+  permissionless: ^0.6.1
 ```
 
 Then run:
