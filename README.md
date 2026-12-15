@@ -18,7 +18,7 @@ Add the packages you need to your `pubspec.yaml`:
 ```yaml
 dependencies:
   # Core ERC-4337 functionality
-  permissionless: ^0.6.0
+  permissionless: ^0.6.1
 
   # Optional: WebAuthn/Passkeys support
   permissionless_passkeys: ^0.2.0
