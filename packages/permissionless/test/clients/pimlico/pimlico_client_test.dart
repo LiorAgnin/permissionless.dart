@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
@@ -649,6 +650,115 @@ void main() {
         ),
         throwsA(isA<ArgumentError>()),
       );
+    });
+
+    test(
+        'getTokenQuotes caches eth_chainId across sequential and concurrent calls',
+        () async {
+      final token = EthereumAddress.fromHex(
+        '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48',
+      );
+      final chainIdGate = Completer<void>();
+      var chainIdCalls = 0;
+
+      client = createPimlicoClient(
+        url: 'http://localhost:8545',
+        entryPoint: EntryPointAddresses.v07,
+        httpClient: MockClient((request) async {
+          final body = jsonDecode(request.body) as Map<String, dynamic>;
+          final method = body['method'] as String;
+          if (method == 'eth_chainId') {
+            chainIdCalls++;
+            await chainIdGate.future;
+            return http.Response(
+              jsonEncode({
+                'jsonrpc': '2.0',
+                'id': body['id'],
+                'result': '0xaa36a7',
+              }),
+              200,
+            );
+          }
+          return http.Response(
+            jsonEncode({
+              'jsonrpc': '2.0',
+              'id': body['id'],
+              'result': tokenQuotesResult(token: token.hex),
+            }),
+            200,
+          );
+        }),
+      );
+
+      // Two concurrent calls share a single in-flight eth_chainId request.
+      final first = client.getTokenQuotes([token]);
+      final second = client.getTokenQuotes([token]);
+      chainIdGate.complete();
+      await Future.wait([first, second]);
+
+      // Subsequent sequential call also reuses the cached chainId.
+      await client.getTokenQuotes([token]);
+
+      expect(chainIdCalls, equals(1));
+    });
+
+    test('getTokenQuotes retries eth_chainId after a transient failure',
+        () async {
+      final token = EthereumAddress.fromHex(
+        '0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48',
+      );
+      var chainIdCalls = 0;
+
+      client = createPimlicoClient(
+        url: 'http://localhost:8545',
+        entryPoint: EntryPointAddresses.v07,
+        httpClient: MockClient((request) async {
+          final body = jsonDecode(request.body) as Map<String, dynamic>;
+          final method = body['method'] as String;
+          if (method == 'eth_chainId') {
+            chainIdCalls++;
+            if (chainIdCalls == 1) {
+              return http.Response(
+                jsonEncode({
+                  'jsonrpc': '2.0',
+                  'id': body['id'],
+                  'error': {'code': -32005, 'message': 'rate limited'},
+                }),
+                200,
+              );
+            }
+            return http.Response(
+              jsonEncode({
+                'jsonrpc': '2.0',
+                'id': body['id'],
+                'result': '0xaa36a7',
+              }),
+              200,
+            );
+          }
+          return http.Response(
+            jsonEncode({
+              'jsonrpc': '2.0',
+              'id': body['id'],
+              'result': tokenQuotesResult(token: token.hex),
+            }),
+            200,
+          );
+        }),
+      );
+
+      await expectLater(
+        client.getTokenQuotes([token]),
+        throwsA(isA<BundlerRpcError>()),
+      );
+
+      final quotes = await client.getTokenQuotes([token]);
+      expect(quotes, hasLength(1));
+      expect(chainIdCalls, equals(2));
+
+      // Cached after succeeding.
+      await client.getTokenQuotes([token]);
+      expect(chainIdCalls, equals(2));
     });
   });
 

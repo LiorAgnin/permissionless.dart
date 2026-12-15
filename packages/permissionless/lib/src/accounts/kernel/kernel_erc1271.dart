@@ -1,8 +1,7 @@
-import 'package:web3dart/web3dart.dart' show keccak256;
-
 import '../../types/address.dart';
 import '../../types/hex.dart';
 import '../../types/typed_data.dart';
+import '../../utils/keccak.dart';
 import '../../utils/message_hash.dart';
 import '../account_owner.dart';
 import 'constants.dart';
@@ -34,7 +33,7 @@ String wrapMessageHash({
   // v0.2.x uses [hash] itself as the struct hash, which no TypedData can
   // express (permissionless.js `wrapMessageHash`).
   return Hex.fromBytes(
-    keccak256(
+    fastKeccak256(
       Hex.decode(
         Hex.concat([
           '0x1901',

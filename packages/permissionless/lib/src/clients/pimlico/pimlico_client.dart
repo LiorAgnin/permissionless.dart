@@ -43,6 +43,19 @@ class PimlicoClient extends BundlerClient {
     required super.entryPoint,
   });
 
+  Future<BigInt>? _chainIdFuture;
+
+  Future<BigInt> _getCachedChainId() => _chainIdFuture ??= _fetchChainId();
+
+  Future<BigInt> _fetchChainId() async {
+    try {
+      return await chainId();
+    } catch (_) {
+      _chainIdFuture = null;
+      rethrow;
+    }
+  }
+
   /// Gets detailed status of a UserOperation.
   ///
   /// Provides more granular status than [getUserOperationReceipt],
@@ -161,7 +174,7 @@ class PimlicoClient extends BundlerClient {
     List<EthereumAddress> tokens, {
     EthereumAddress? entryPoint,
   }) async {
-    final chain = await chainId();
+    final chain = await _getCachedChainId();
     final result = await rpcClient.call(
       'pimlico_getTokenQuotes',
       [

@@ -1,11 +1,11 @@
 import 'dart:typed_data';
 
-import 'package:web3dart/web3dart.dart';
-
 import '../types/address.dart';
 import '../types/hex.dart';
 import '../types/typed_data.dart';
+import '../utils/keccak.dart';
 import '../utils/message_hash.dart';
+import '../utils/secp256k1.dart';
 
 /// Owner type identifiers for smart account owners.
 ///
@@ -84,24 +84,26 @@ class PrivateKeyOwner implements AccountOwner {
   ///
   /// The private key can optionally include the '0x' prefix.
   PrivateKeyOwner(String privateKeyHex)
-      : _privateKey = EthPrivateKey.fromHex(privateKeyHex);
+      : _privateKey = parseSecp256k1PrivateKey(privateKeyHex);
 
-  final EthPrivateKey _privateKey;
+  final BigInt _privateKey;
+  late final Uint8List _publicKey = secp256k1PublicKey(_privateKey);
+  late final EthereumAddress _address =
+      EthereumAddress(fastKeccak256(_publicKey).sublist(12));
 
   @override
   String get type => OwnerType.local;
 
   @override
-  EthereumAddress get address => _privateKey.address;
+  EthereumAddress get address => _address;
 
   /// The uncompressed secp256k1 public key (64 bytes, without the `04`
-  /// prefix; web3dart's `privateKeyBytesToPublic` already drops it).
-  Uint8List get publicKey => privateKeyBytesToPublic(_privateKey.privateKey);
+  /// prefix).
+  Uint8List get publicKey => Uint8List.fromList(_publicKey);
 
   @override
-  Future<String> signPersonalMessage(String hash) async => Hex.fromBytes(
-        _privateKey.signPersonalMessageToUint8List(Hex.decode(hash)),
-      );
+  Future<String> signPersonalMessage(String hash) async =>
+      _signDigest(hashMessageBytes(Hex.decode(hash)));
 
   @override
   Future<String> signRawHash(String hash) async => _signDigest(hash);
@@ -112,9 +114,9 @@ class PrivateKeyOwner implements AccountOwner {
 
   /// ECDSA over the 32-byte [digest] as `r ‖ s ‖ v` (65 bytes).
   ///
-  /// web3dart's `sign` already returns `v` as 27 or 28.
+  /// [secp256k1Sign] returns `v` as 27 or 28.
   String _signDigest(String digest) {
-    final sig = sign(Hex.decode(digest), _privateKey.privateKey);
+    final sig = secp256k1Sign(Hex.decode(digest), _privateKey);
     return Hex.concat([
       Hex.fromBigInt(sig.r, byteLength: 32),
       Hex.fromBigInt(sig.s, byteLength: 32),

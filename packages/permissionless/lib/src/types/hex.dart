@@ -106,11 +106,13 @@ class Hex {
     return BigInt.parse(clean, radix: 16);
   }
 
+  static final RegExp _hexPattern = RegExp(r'^[0-9a-fA-F]+$');
+
   /// Checks if a string is a valid hex string.
   static bool isValid(String hexString) {
     final clean = strip0x(hexString);
     if (clean.isEmpty) return true;
-    return RegExp(r'^[0-9a-fA-F]+$').hasMatch(clean);
+    return _hexPattern.hasMatch(clean);
   }
 
   /// Empty hex value.

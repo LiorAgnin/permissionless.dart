@@ -1,7 +1,5 @@
 import 'dart:typed_data';
 
-import 'package:web3dart/web3dart.dart' show keccak256;
-
 import '../../clients/public/public_client.dart';
 import '../../clients/smart_account/smart_account_interface.dart';
 import '../../constants/entry_point.dart';
@@ -11,6 +9,7 @@ import '../../types/typed_data.dart';
 import '../../types/user_operation.dart';
 import '../../utils/encoding.dart';
 import '../../utils/erc7579.dart';
+import '../../utils/keccak.dart';
 import '../../utils/message_hash.dart';
 import '../../utils/packed_user_operation.dart' as packing;
 import '../account_owner.dart';
@@ -386,8 +385,8 @@ class SafeSmartAccount
   /// - bytecode = proxyCreationCode ++ uint256(singleton)
   /// - address = keccak256(0xff ++ factory ++ salt ++ keccak256(bytecode))[12:]
   EthereumAddress _computeCreate2Address(String proxyCreationCode) {
-    final initializerHash = keccak256(Hex.decode(_getInitializer()));
-    final salt = keccak256(
+    final initializerHash = fastKeccak256(Hex.decode(_getInitializer()));
+    final salt = fastKeccak256(
       Hex.decode(
         Hex.concat([
           Hex.fromBytes(initializerHash),
@@ -395,7 +394,7 @@ class SafeSmartAccount
         ]),
       ),
     );
-    final bytecodeHash = keccak256(
+    final bytecodeHash = fastKeccak256(
       Hex.decode(
         Hex.concat([
           proxyCreationCode,
@@ -403,7 +402,7 @@ class SafeSmartAccount
         ]),
       ),
     );
-    final addressHash = keccak256(
+    final addressHash = fastKeccak256(
       Hex.decode(
         Hex.concat([
           '0xff',
@@ -700,31 +699,35 @@ class SafeSmartAccount
         signatures,
       ]);
 
-  /// Signs [hash] with every owner in signer order and concatenates the
-  /// Safe signatures. WebAuthn owners sign [hash] with P256; ECDSA owners
-  /// sign via [ecdsaSign].
+  /// Signs [hash] with every owner concurrently and concatenates the Safe
+  /// signatures in ascending signer order. WebAuthn owners sign [hash] with
+  /// P256; ECDSA owners sign via [ecdsaSign].
   Future<String> _signWithOwners(
     String hash,
     Future<String> Function(AccountOwner owner) ecdsaSign,
   ) async {
-    final signatures = <_SignatureEntry>[];
-    for (final (owner, signer) in _ownersBySigner) {
-      if (owner is WebAuthnAccountOwner) {
-        final p256 = await owner.signP256(hash);
-        signatures.add(
-          (
-            signer: signer,
-            data: encodeSafeWebAuthnSignature(p256),
-            isDynamic: true,
-          ),
-        );
-      } else {
-        signatures.add(
-          (signer: signer, data: await ecdsaSign(owner), isDynamic: false),
-        );
-      }
-    }
+    final signatures = await Future.wait<_SignatureEntry>([
+      for (final (owner, signer) in _ownersBySigner)
+        _signSingleOwner(owner, signer, hash, ecdsaSign),
+    ]);
     return _concatSignatures(signatures);
+  }
+
+  Future<_SignatureEntry> _signSingleOwner(
+    AccountOwner owner,
+    EthereumAddress signer,
+    String hash,
+    Future<String> Function(AccountOwner owner) ecdsaSign,
+  ) async {
+    if (owner is WebAuthnAccountOwner) {
+      final p256 = await owner.signP256(hash);
+      return (
+        signer: signer,
+        data: encodeSafeWebAuthnSignature(p256),
+        isDynamic: true,
+      );
+    }
+    return (signer: signer, data: await ecdsaSign(owner), isDynamic: false);
   }
 
   /// Signs a personal message (EIP-191) via SafeMessage EIP-712 wrapper.

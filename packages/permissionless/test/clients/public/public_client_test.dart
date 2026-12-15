@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
@@ -331,6 +332,113 @@ void main() {
 
         expect(feeData.gasPrice, equals(BigInt.from(1000000000)));
         expect(feeData.maxPriorityFeePerGas, equals(BigInt.from(2000000000)));
+      });
+
+      test('runs eth_gasPrice and eth_maxPriorityFeePerGas concurrently',
+          () async {
+        final gasPriceStarted = Completer<void>();
+        final priorityFeeStarted = Completer<void>();
+        final release = Completer<void>();
+
+        void checkBothStarted() {
+          if (gasPriceStarted.isCompleted &&
+              priorityFeeStarted.isCompleted &&
+              !release.isCompleted) {
+            release.complete();
+          }
+        }
+
+        final mockClient = MockClient((request) async {
+          final body = jsonDecode(request.body) as Map<String, dynamic>;
+          final method = body['method'] as String;
+          if (method == 'eth_gasPrice') {
+            gasPriceStarted.complete();
+          } else if (method == 'eth_maxPriorityFeePerGas') {
+            priorityFeeStarted.complete();
+          }
+          checkBothStarted();
+          await release.future;
+
+          final result = switch (method) {
+            'eth_gasPrice' => '0x3b9aca00',
+            'eth_maxPriorityFeePerGas' => '0x77359400',
+            _ => null,
+          };
+          return http.Response(
+            jsonEncode({'jsonrpc': '2.0', 'id': body['id'], 'result': result}),
+            200,
+          );
+        });
+        client = createPublicClient(
+          url: 'http://localhost:8545',
+          httpClient: mockClient,
+        );
+
+        final feeData = await client.getFeeData();
+
+        expect(release.isCompleted, isTrue);
+        expect(feeData.gasPrice, equals(BigInt.from(1000000000)));
+        expect(feeData.maxPriorityFeePerGas, equals(BigInt.from(2000000000)));
+      });
+
+      test('returns null priority fee when EIP-1559 RPC returns an error',
+          () async {
+        final mockClient = MockClient((request) async {
+          final body = jsonDecode(request.body) as Map<String, dynamic>;
+          final method = body['method'] as String;
+          if (method == 'eth_maxPriorityFeePerGas') {
+            return http.Response(
+              jsonEncode({
+                'jsonrpc': '2.0',
+                'id': body['id'],
+                'error': {'code': -32601, 'message': 'Method not found'},
+              }),
+              200,
+            );
+          }
+          return http.Response(
+            jsonEncode({
+              'jsonrpc': '2.0',
+              'id': body['id'],
+              'result': '0x3b9aca00',
+            }),
+            200,
+          );
+        });
+        client = createPublicClient(
+          url: 'http://localhost:8545',
+          httpClient: mockClient,
+        );
+
+        final feeData = await client.getFeeData();
+
+        expect(feeData.gasPrice, equals(BigInt.from(1000000000)));
+        expect(feeData.maxPriorityFeePerGas, isNull);
+      });
+
+      test('propagates non-Exception errors from eth_maxPriorityFeePerGas',
+          () async {
+        final mockClient = MockClient((request) async {
+          final body = jsonDecode(request.body) as Map<String, dynamic>;
+          final method = body['method'] as String;
+          if (method == 'eth_maxPriorityFeePerGas') {
+            throw StateError('unexpected failure');
+          }
+          return http.Response(
+            jsonEncode({
+              'jsonrpc': '2.0',
+              'id': body['id'],
+              'result': '0x3b9aca00',
+            }),
+            200,
+          );
+        });
+        client = createPublicClient(
+          url: 'http://localhost:8545',
+          httpClient: mockClient,
+        );
+
+        await expectLater(client.getFeeData(), throwsStateError);
       });
     });
 

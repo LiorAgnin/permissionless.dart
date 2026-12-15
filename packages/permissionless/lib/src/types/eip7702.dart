@@ -1,8 +1,9 @@
 import 'dart:typed_data';
 
 import 'package:web3dart/web3dart.dart' as crypto;
-import 'package:web3dart/web3dart.dart' show EthPrivateKey;
 
+import '../utils/keccak.dart';
+import '../utils/secp256k1.dart';
 import 'address.dart';
 import 'hex.dart';
 
@@ -131,7 +132,7 @@ class Eip7702Authorization {
     required BigInt nonce,
     required String privateKey,
   }) async {
-    final key = EthPrivateKey.fromHex(privateKey);
+    final key = parseSecp256k1PrivateKey(privateKey);
 
     final authHash = _computeAuthorizationHash(
       chainId: chainId,
@@ -139,12 +140,7 @@ class Eip7702Authorization {
       nonce: nonce,
     );
 
-    // Not signToEcSignature: it keccak-hashes again, and authHash already is
-    // the keccak256 digest that gets signed.
-    final signature = crypto.sign(
-      Uint8List.fromList(authHash),
-      key.privateKey,
-    );
+    final signature = secp256k1Sign(authHash, key);
 
     return Eip7702Authorization(
       chainId: chainId,
@@ -157,12 +153,12 @@ class Eip7702Authorization {
   }
 
   /// `keccak256(0x05 || rlp([chain_id, address, nonce]))` (EIP-7702 MAGIC).
-  static List<int> _computeAuthorizationHash({
+  static Uint8List _computeAuthorizationHash({
     required BigInt chainId,
     required EthereumAddress address,
     required BigInt nonce,
   }) =>
-      crypto.keccak256(
+      fastKeccak256(
         Uint8List.fromList([
           0x05,
           ...crypto.encode([chainId, Hex.decode(address.hex), nonce]),

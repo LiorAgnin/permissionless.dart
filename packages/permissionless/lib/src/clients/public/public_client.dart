@@ -162,19 +162,23 @@ class PublicClient {
   /// Returns both legacy gas price and EIP-1559 priority fee
   /// (if supported by the network).
   Future<FeeData> getFeeData() async {
-    final gasPrice = await getGasPrice();
+    final gasPriceFuture = getGasPrice();
+    final maxPriorityFeeFuture = _tryGetMaxPriorityFeePerGas();
 
-    BigInt? maxPriorityFee;
+    await Future.wait<void>([gasPriceFuture, maxPriorityFeeFuture]);
+    return FeeData(
+      gasPrice: await gasPriceFuture,
+      maxPriorityFeePerGas: await maxPriorityFeeFuture,
+    );
+  }
+
+  Future<BigInt?> _tryGetMaxPriorityFeePerGas() async {
     try {
-      maxPriorityFee = await getMaxPriorityFeePerGas();
+      return await getMaxPriorityFeePerGas();
     } on Exception {
       // Network might not support EIP-1559
+      return null;
     }
-
-    return FeeData(
-      gasPrice: gasPrice,
-      maxPriorityFeePerGas: maxPriorityFee,
-    );
   }
 
   /// Gets the ERC-4337 nonce for a smart account from the EntryPoint.

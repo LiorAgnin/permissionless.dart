@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
@@ -128,6 +129,67 @@ void main() {
         ),
         equals('kernel.advanced.0.3.1'),
       );
+    });
+  });
+
+  group('getInstalledModulesOfType concurrency', () {
+    test('queries modules concurrently and preserves candidate order',
+        () async {
+      final module1 = EthereumAddress.fromHex(
+        '0x1111111111111111111111111111111111111111',
+      );
+      final module2 = EthereumAddress.fromHex(
+        '0x2222222222222222222222222222222222222222',
+      );
+      final module3 = EthereumAddress.fromHex(
+        '0x3333333333333333333333333333333333333333',
+      );
+      const boolFalse =
+          '0x0000000000000000000000000000000000000000000000000000000000000000';
+
+      final started = <String>[];
+      final completers = <String, Completer<String>>{
+        module1.hex.substring(2): Completer<String>(),
+        module2.hex.substring(2): Completer<String>(),
+        module3.hex.substring(2): Completer<String>(),
+      };
+
+      final client = createPublicClient(
+        url: 'http://localhost:8545',
+        httpClient: MockClient((request) async {
+          final body = jsonDecode(request.body) as Map<String, dynamic>;
+          final tx =
+              (body['params'] as List<dynamic>)[0] as Map<String, dynamic>;
+          final data = (tx['data'] as String).toLowerCase();
+
+          final key = completers.keys.singleWhere(data.contains);
+          started.add(key);
+
+          // Complete only once all 3 requests are in flight, and finish them
+          // in reverse order to verify candidate ordering is preserved.
+          if (started.length == 3) {
+            completers[module3.hex.substring(2)]!.complete(boolTrue);
+            completers[module2.hex.substring(2)]!.complete(boolFalse);
+            completers[module1.hex.substring(2)]!.complete(boolTrue);
+          }
+
+          final result = await completers[key]!.future;
+          return http.Response(
+            jsonEncode({'jsonrpc': '2.0', 'id': body['id'], 'result': result}),
+            200,
+          );
+        }),
+      );
+
+      final installed = await getInstalledModulesOfType(
+        publicClient: client,
+        account: account,
+        moduleType: Erc7579ModuleType.validator,
+        candidateModules: [module1, module2, module3],
+      );
+
+      expect(started, hasLength(3));
+      expect(installed, equals([module1, module3]));
     });
   });
 }
