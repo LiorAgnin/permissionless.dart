@@ -5,10 +5,44 @@ import 'package:web3dart/web3dart.dart';
 import '../types/address.dart';
 import '../types/hex.dart';
 import 'abi_type.dart';
+import 'keccak.dart';
+
+class _ParsedFunction {
+  const _ParsedFunction({
+    required this.types,
+    required this.tuple,
+    required this.selector,
+    required this.selectorHex,
+  });
+
+  final List<String> types;
+  final TupleType tuple;
+  final Uint8List selector;
+  final String selectorHex;
+}
+
+class _ParsedParameters {
+  const _ParsedParameters({
+    required this.types,
+    required this.tuple,
+  });
+
+  final List<String> types;
+  final TupleType tuple;
+}
 
 /// ABI encoding utilities for Ethereum smart contract interactions.
 class AbiEncoder {
   AbiEncoder._();
+
+  static const int _maxCacheSize = 512;
+  static final Map<String, String> _selectorCache = {};
+  static final Map<String, _ParsedFunction> _functionCache = {};
+  static final Map<String, _ParsedParameters> _parameterCache = {};
+  static const _ParsedParameters _emptyParameters = _ParsedParameters(
+    types: [],
+    tuple: TupleType([]),
+  );
 
   /// Encodes an address (20 bytes, left-padded to 32 bytes).
   static String encodeAddress(EthereumAddress address) =>
@@ -56,8 +90,16 @@ class AbiEncoder {
 
   /// Computes the function selector (first 4 bytes of keccak256(signature)).
   static String functionSelector(String signature) {
-    final hash = keccak256(Uint8List.fromList(signature.codeUnits));
-    return Hex.slice(Hex.fromBytes(hash), 0, 4);
+    final cached = _selectorCache[signature];
+    if (cached != null) return cached;
+
+    final hash = fastKeccak256Utf8(signature);
+    final selector = Hex.fromBytes(Uint8List.sublistView(hash, 0, 4));
+    if (_selectorCache.length >= _maxCacheSize) {
+      _selectorCache.clear();
+    }
+    _selectorCache[signature] = selector;
+    return selector;
   }
 
   /// Encodes a function call with parameters.
@@ -93,7 +135,7 @@ class AbiEncoder {
     String functionSignature, [
     List<dynamic> args = const [],
   ]) {
-    final parsed = _parseFunctionSignature(functionSignature);
+    final parsed = _getParsedFunction(functionSignature);
     if (parsed.types.length != args.length) {
       throw ArgumentError(
         'Argument count mismatch: expected ${parsed.types.length}, '
@@ -101,36 +143,51 @@ class AbiEncoder {
       );
     }
 
-    final function =
-        ContractFunction(parsed.name, _abiParameters(parsed.types));
+    if (args.isEmpty) return parsed.selectorHex;
+
     final converted = <dynamic>[
       for (var i = 0; i < args.length; i++)
         _convertAbiArg(parsed.types[i], args[i]),
     ];
 
-    return Hex.fromBytes(function.encodeCall(converted));
+    final sink = LengthTrackingByteSink()..add(parsed.selector);
+    parsed.tuple.encode(converted, sink);
+    return Hex.fromBytes(sink.asBytes());
   }
 
   /// ABI-encodes [values] as the tuple [types] (Solidity `abi.encode`, viem
   /// `encodeAbiParameters`), e.g. constructor arguments or struct hashes.
   ///
   /// Accepts the same argument forms as [encodeFunctionData].
-  static String encodeParameters(List<String> types, List<dynamic> values) =>
-      Hex.slice(encodeFunctionData(_parametersSignature(types), values), 4);
+  static String encodeParameters(List<String> types, List<dynamic> values) {
+    final parsed = _getParsedParameters(types);
+    if (parsed.types.length != values.length) {
+      throw ArgumentError(
+        'Argument count mismatch: expected ${parsed.types.length}, '
+        'got ${values.length}',
+      );
+    }
+
+    if (values.isEmpty) return Hex.empty;
+
+    final converted = <dynamic>[
+      for (var i = 0; i < values.length; i++)
+        _convertAbiArg(parsed.types[i], values[i]),
+    ];
+
+    final sink = LengthTrackingByteSink();
+    parsed.tuple.encode(converted, sink);
+    return Hex.fromBytes(sink.asBytes());
+  }
 
   /// Inverse of [encodeParameters] (viem `decodeAbiParameters`).
   static List<dynamic> decodeParameters(List<String> types, String data) {
-    final signature = _parametersSignature(types);
-    return decodeFunctionData(
-      signature,
-      Hex.concat([functionSelector(signature), data]),
-    );
-  }
+    final parsed = _getParsedParameters(types);
+    if (parsed.types.isEmpty) return <dynamic>[];
 
-  // `abi.encode(params)` is the argument block of any function taking those
-  // params, so the parameter codec reuses the function codec.
-  static String _parametersSignature(List<String> types) =>
-      'parameters(${types.join(',')})';
+    final bytes = Hex.decode(data);
+    return List<dynamic>.from(parsed.tuple.decode(bytes.buffer, 0).data);
+  }
 
   /// Decodes function calldata produced by [encodeFunctionData] (or equivalent).
   ///
@@ -145,26 +202,25 @@ class AbiEncoder {
     String functionSignature,
     String data,
   ) {
-    final parsed = _parseFunctionSignature(functionSignature);
-    final parameters = _abiParameters(parsed.types);
-    final function = ContractFunction(parsed.name, parameters);
-    final expectedSelector = Hex.fromBytes(function.selector).toLowerCase();
+    final parsed = _getParsedFunction(functionSignature);
 
     final hex = Hex.strip0x(data);
     if (hex.length < 8) {
       throw ArgumentError('Call data too short for function selector');
     }
     final actualSelector = '0x${hex.substring(0, 8)}'.toLowerCase();
-    if (actualSelector != expectedSelector) {
+    if (actualSelector != parsed.selectorHex) {
       throw ArgumentError(
-        'Selector mismatch: expected $expectedSelector, got $actualSelector',
+        'Selector mismatch: expected ${parsed.selectorHex}, '
+        'got $actualSelector',
       );
     }
 
+    if (parsed.types.isEmpty) return <dynamic>[];
+
     final paramsHex = hex.substring(8);
     final bytes = Hex.decode(paramsHex.isEmpty ? '0x' : '0x$paramsHex');
-    final tuple = TupleType(parameters.map((p) => p.type).toList());
-    return List<dynamic>.from(tuple.decode(bytes.buffer, 0).data);
+    return List<dynamic>.from(parsed.tuple.decode(bytes.buffer, 0).data);
   }
 
   /// Encodes multiple values with dynamic types.
@@ -209,14 +265,51 @@ class AbiEncoder {
     return (name: name, types: _splitAbiParameterTypes(paramsStr));
   }
 
-  static List<FunctionParameter<dynamic>> _abiParameters(List<String> types) =>
-      [
-        for (var i = 0; i < types.length; i++)
-          FunctionParameter<dynamic>(
-            'arg$i',
-            parseAbiType(_checkAbiType(types[i])),
-          ),
-      ];
+  static _ParsedFunction _getParsedFunction(String functionSignature) {
+    final cached = _functionCache[functionSignature];
+    if (cached != null) return cached;
+
+    final parsed = _parseFunctionSignature(functionSignature);
+    final abiTypes = [
+      for (final type in parsed.types) parseAbiType(_checkAbiType(type)),
+    ];
+    final canonicalSignature =
+        '${parsed.name}(${abiTypes.map((t) => t.name).join(',')})';
+    final selector = fastKeccak256Utf8(canonicalSignature).sublist(0, 4);
+    final entry = _ParsedFunction(
+      types: parsed.types,
+      tuple: TupleType(abiTypes),
+      selector: selector,
+      selectorHex: Hex.fromBytes(selector),
+    );
+    if (_functionCache.length >= _maxCacheSize) {
+      _functionCache.clear();
+    }
+    _functionCache[functionSignature] = entry;
+    return entry;
+  }
+
+  static _ParsedParameters _getParsedParameters(List<String> types) {
+    if (types.isEmpty) return _emptyParameters;
+
+    final key = types.join(';');
+    final cached = _parameterCache[key];
+    if (cached != null) return cached;
+
+    final normalized = [for (final type in types) type.trim()];
+    final abiTypes = [
+      for (final type in normalized) parseAbiType(_checkAbiType(type)),
+    ];
+    final entry = _ParsedParameters(
+      types: normalized,
+      tuple: TupleType(abiTypes),
+    );
+    if (_parameterCache.length >= _maxCacheSize) {
+      _parameterCache.clear();
+    }
+    _parameterCache[key] = entry;
+    return entry;
+  }
 
   static final RegExp _arrayType = RegExp(r'^(.*)\[(\d*)\]$');
 

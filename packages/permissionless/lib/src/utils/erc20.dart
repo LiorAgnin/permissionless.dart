@@ -1,10 +1,13 @@
-import 'package:web3dart/web3dart.dart';
+import 'dart:typed_data';
 
 import '../types/address.dart';
 import '../types/hex.dart';
 import '../types/user_operation.dart';
 import 'encoding.dart';
+import 'keccak.dart';
 import 'state_override.dart';
+
+final BigInt _mask32 = BigInt.from(0xFFFFFFFF);
 
 const String _approveSignature = 'approve(address,uint256)';
 const String _allowanceSignature = 'allowance(address,address)';
@@ -218,22 +221,14 @@ List<StateOverride> erc20AllowanceOverride({
   // Calculate the storage slot for allowance[owner][spender]
   // This is: keccak256(spender . keccak256(owner . slot))
   // where '.' is concatenation
+  final buffer = Uint8List(64)..setRange(12, 32, owner.value);
+  _writeUint256(buffer, 32, slot);
+  final innerHash = fastKeccak256(buffer);
 
-  final ownerSlotData = Hex.decode(
-    Hex.concat([
-      AbiEncoder.encodeAddress(owner),
-      AbiEncoder.encodeUint256(slot),
-    ]),
-  );
-  final innerHash = keccak256(ownerSlotData);
-
-  final spenderInnerData = Hex.decode(
-    Hex.concat([
-      AbiEncoder.encodeAddress(spender),
-      Hex.fromBytes(innerHash),
-    ]),
-  );
-  final storageSlot = keccak256(spenderInnerData);
+  buffer
+    ..setRange(12, 32, spender.value)
+    ..setRange(32, 64, innerHash);
+  final storageSlot = fastKeccak256(buffer);
 
   return [
     StateOverride(
@@ -286,13 +281,9 @@ List<StateOverride> erc20BalanceOverride({
 
   // Calculate the storage slot for balances[owner]
   // This is: keccak256(abi.encode(owner, slot))
-  final ownerSlotData = Hex.decode(
-    Hex.concat([
-      AbiEncoder.encodeAddress(owner),
-      AbiEncoder.encodeUint256(slot),
-    ]),
-  );
-  final storageSlot = keccak256(ownerSlotData);
+  final buffer = Uint8List(64)..setRange(12, 32, owner.value);
+  _writeUint256(buffer, 32, slot);
+  final storageSlot = fastKeccak256(buffer);
 
   return [
     StateOverride(
@@ -405,4 +396,25 @@ class Erc20StorageSlots {
 
   /// DAI allowance slot (slot 3).
   static final BigInt daiAllowance = BigInt.from(3);
+}
+
+void _writeUint256(Uint8List out, int offset, BigInt value) {
+  if (value.isNegative || value.bitLength > 256) {
+    throw ArgumentError.value(
+      value,
+      'value',
+      'must fit in uint256 (0 <= value < 2^256)',
+    );
+  }
+  var v = value;
+  var pos = offset + 32;
+  while (v > BigInt.zero) {
+    pos -= 4;
+    final chunk = (v & _mask32).toInt();
+    out[pos] = (chunk >>> 24) & 0xff;
+    out[pos + 1] = (chunk >>> 16) & 0xff;
+    out[pos + 2] = (chunk >>> 8) & 0xff;
+    out[pos + 3] = chunk & 0xff;
+    v >>= 32;
+  }
 }

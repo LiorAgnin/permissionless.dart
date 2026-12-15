@@ -132,34 +132,68 @@ class SmartAccountClient {
   /// Gets the address of the smart account.
   Future<EthereumAddress> getAddress() => account.getAddress();
 
-  /// Creates an EIP-7702 authorization if needed.
-  ///
-  /// Returns null if authorization is not needed (non-EIP-7702 account, or
-  /// the EOA is already delegated to this account's logic contract).
+  /// Resolves deployment state for [sender] and, for EIP-7702 accounts,
+  /// creates an authorization when the EOA is not yet delegated to this
+  /// account's logic contract — reusing a single `eth_getCode` call when
+  /// [sender] is the EOA address.
   ///
   /// If the EOA has code delegated to a *different* implementation (e.g. ran
   /// Simple7702 then Kernel7702 with the same key), a new authorization is
   /// created so the bundler can re-delegate.
-  Future<Eip7702Authorization?> _createAuthorizationIfNeeded() async {
-    if (account is! Eip7702SmartAccount) {
-      return null;
+  Future<({bool isDeployed, Eip7702Authorization? authorization})>
+      _resolveDeploymentAndAuth({
+    required EthereumAddress sender,
+    required bool senderWasOverridden,
+    required bool skipDeploymentCheck,
+  }) async {
+    if (account is Eip7702SmartAccount) {
+      final eip7702 = account as Eip7702SmartAccount;
+      final eoaAddress =
+          senderWasOverridden ? await eip7702.getAddress() : sender;
+
+      final String senderCode;
+      final String eoaCode;
+      if (eoaAddress == sender) {
+        senderCode = eoaCode = await publicClient.getCode(sender);
+      } else if (skipDeploymentCheck) {
+        senderCode = '0x';
+        eoaCode = await publicClient.getCode(eoaAddress);
+      } else {
+        final codes = await Future.wait([
+          publicClient.getCode(sender),
+          publicClient.getCode(eoaAddress),
+        ]);
+        senderCode = codes[0];
+        eoaCode = codes[1];
+      }
+
+      final isDeployed = _hasCode(senderCode);
+      final lowerCode = eoaCode.toLowerCase();
+
+      // An active EIP-7702 delegation is `0xef0100 ‖ implementation`. Any other
+      // code (none, a different implementation, or non-7702 code) gets a fresh
+      // authorization; the bundler rejects it if the EOA cannot be delegated.
+      final isDelegatedHere = lowerCode.length >= 48 &&
+          lowerCode.startsWith('0xef0100') &&
+          '0x${lowerCode.substring(8, 48)}' == eip7702.accountLogicAddress.hex;
+      if (isDelegatedHere) {
+        return (isDeployed: isDeployed, authorization: null);
+      }
+
+      final eoaNonce = await publicClient.getTransactionCount(eoaAddress);
+      final authorization = await eip7702.getAuthorization(nonce: eoaNonce);
+      return (isDeployed: isDeployed, authorization: authorization);
     }
 
-    final eip7702 = account as Eip7702SmartAccount;
-    final address = await eip7702.getAddress();
-    final code = (await publicClient.getCode(address)).toLowerCase();
+    if (skipDeploymentCheck) {
+      return (isDeployed: false, authorization: null);
+    }
 
-    // An active EIP-7702 delegation is `0xef0100 ‖ implementation`. Any other
-    // code (none, a different implementation, or non-7702 code) gets a fresh
-    // authorization; the bundler rejects it if the EOA cannot be delegated.
-    final isDelegatedHere = code.length >= 48 &&
-        code.startsWith('0xef0100') &&
-        '0x${code.substring(8, 48)}' == eip7702.accountLogicAddress.hex;
-    if (isDelegatedHere) return null;
-
-    final eoaNonce = await publicClient.getTransactionCount(address);
-    return eip7702.getAuthorization(nonce: eoaNonce);
+    final isDeployed = await publicClient.isDeployed(sender);
+    return (isDeployed: isDeployed, authorization: null);
   }
+
+  static bool _hasCode(String code) => code != '0x' && code.length > 2;
 
   /// Prepares a UserOperation without signing.
   ///
@@ -281,13 +315,26 @@ class SmartAccountClient {
     _requireCalls(calls, callData);
 
     final resolvedContext = paymasterContext ?? this.paymasterContext;
+    final senderWasOverridden = sender != null;
     sender ??= await account.getAddress();
 
-    final authorization = await _createAuthorizationIfNeeded();
-    final needsAuth = authorization != null;
+    // Run independent pre-stub RPCs concurrently (viem prepareUserOperation).
+    final deploymentFuture = _resolveDeploymentAndAuth(
+      sender: sender,
+      senderWasOverridden: senderWasOverridden,
+      skipDeploymentCheck: factory != null || factoryData != null,
+    );
+    final nonceFuture = _resolveNonce(sender, nonce);
+    final feesFuture = _resolveFees(
+      maxFeePerGas: maxFeePerGas,
+      maxPriorityFeePerGas: maxPriorityFeePerGas,
+    );
 
-    final isDeployed = await publicClient.isDeployed(sender);
-    final accountNonce = await _resolveNonce(sender, nonce);
+    await Future.wait<void>([deploymentFuture, nonceFuture, feesFuture]);
+    final (:isDeployed, :authorization) = await deploymentFuture;
+    final accountNonce = await nonceFuture;
+    final fees = await feesFuture;
+    final needsAuth = authorization != null;
 
     // Resolve factory: honor overrides, else derive
     var resolvedFactory = factory;
@@ -321,12 +368,6 @@ class SmartAccountClient {
           calls!,
           deploysAccount: resolvedFactory != null,
         );
-
-    // Resolve fees: keep both when supplied; else hook; else 2× getFeeData
-    final fees = await _resolveFees(
-      maxFeePerGas: maxFeePerGas,
-      maxPriorityFeePerGas: maxPriorityFeePerGas,
-    );
 
     var userOp = UserOperationV07(
       sender: sender,
@@ -706,16 +747,18 @@ class SmartAccountClient {
     final resolvedContext = paymasterContext ?? this.paymasterContext;
     sender ??= await account.getAddress();
 
-    final isDeployed = await publicClient.isDeployed(sender);
-    final accountNonce = await _resolveNonce(sender, nonce);
-
-    final resolvedInitCode =
-        initCode ?? (isDeployed ? '0x' : await account.getInitCode());
-
-    final fees = await _resolveFees(
+    final initCodeFuture =
+        initCode != null ? Future.value(initCode) : _resolveInitCodeV06(sender);
+    final nonceFuture = _resolveNonce(sender, nonce);
+    final feesFuture = _resolveFees(
       maxFeePerGas: maxFeePerGas,
       maxPriorityFeePerGas: maxPriorityFeePerGas,
     );
+
+    await Future.wait<void>([initCodeFuture, nonceFuture, feesFuture]);
+    final resolvedInitCode = await initCodeFuture;
+    final accountNonce = await nonceFuture;
+    final fees = await feesFuture;
 
     final resolvedCallData = callData ??
         encodeUserOperationCalls(
@@ -770,6 +813,11 @@ class SmartAccountClient {
     if (finalData != null) userOp = userOp.withPaymasterDataV06(finalData);
 
     return userOp;
+  }
+
+  Future<String> _resolveInitCodeV06(EthereumAddress sender) async {
+    if (await publicClient.isDeployed(sender)) return '0x';
+    return account.getInitCode();
   }
 
   /// Signs a prepared UserOperation v0.6.

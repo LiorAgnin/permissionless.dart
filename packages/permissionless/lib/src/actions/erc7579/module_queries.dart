@@ -146,22 +146,20 @@ Future<List<EthereumAddress>> getInstalledModulesOfType({
   required Erc7579ModuleType moduleType,
   required List<EthereumAddress> candidateModules,
 }) async {
-  final installed = <EthereumAddress>[];
+  final results = await Future.wait([
+    for (final module in candidateModules)
+      isModuleInstalled(
+        publicClient: publicClient,
+        account: account,
+        moduleType: moduleType,
+        module: module,
+      ),
+  ]);
 
-  for (final module in candidateModules) {
-    final isInstalled = await isModuleInstalled(
-      publicClient: publicClient,
-      account: account,
-      moduleType: moduleType,
-      module: module,
-    );
-
-    if (isInstalled) {
-      installed.add(module);
-    }
-  }
-
-  return installed;
+  return [
+    for (var i = 0; i < candidateModules.length; i++)
+      if (results[i]) candidateModules[i],
+  ];
 }
 
 /// `eth_call` to [account]; `0x` is an error, as with viem `readContract`

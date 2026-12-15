@@ -141,17 +141,19 @@ Future<Erc20PaymasterResult> prepareUserOperationForErc20Paymaster({
 }) async {
   // permissionless.js parity: quoted for `account.entryPoint.address`, the
   // EntryPoint the op is sponsored and sent on, not the Pimlico client's.
-  final quote = tokenQuoteFor(
-    token,
-    await pimlicoClient.getTokenQuotes(
-      [token],
-      entryPoint: smartAccountClient.account.entryPoint,
-    ),
+  final quotesFuture = pimlicoClient.getTokenQuotes(
+    [token],
+    entryPoint: smartAccountClient.account.entryPoint,
   );
+  final accountAddressFuture =
+      Future<EthereumAddress>.sync(smartAccountClient.account.getAddress);
+  await Future.wait<void>([quotesFuture, accountAddressFuture]);
+
+  final quote = tokenQuoteFor(token, await quotesFuture);
   final paymasterAddress = quote.paymaster;
 
   // A max approval keeps gas simulation from failing on allowance checks.
-  final accountAddress = await smartAccountClient.account.getAddress();
+  final accountAddress = await accountAddressFuture;
   final callsWithDummyApproval = _withApproval(
     calls,
     token: token,
@@ -185,7 +187,7 @@ Future<Erc20PaymasterResult> prepareUserOperationForErc20Paymaster({
   // (permissionless.js parity: its prepare step substitutes stub data).
   final paymasterContext = PaymasterContext(token: token);
 
-  final prepared = await smartAccountClient.prepareUserOperationWithAuth(
+  final preparedFuture = smartAccountClient.prepareUserOperationWithAuth(
     calls: callsWithDummyApproval,
     maxFeePerGas: maxFeePerGas,
     maxPriorityFeePerGas: maxPriorityFeePerGas,
@@ -194,17 +196,20 @@ Future<Erc20PaymasterResult> prepareUserOperationForErc20Paymaster({
     stateOverride: stateOverride,
     skipFinalPaymasterData: true,
   );
-  final initialUserOp = prepared.userOp;
-  final authorization = prepared.authorization;
-
-  final maxCostInToken = estimateTokenCost(quote: quote, userOp: initialUserOp);
-
-  final currentAllowance = await getTokenAllowance(
+  final allowanceFuture = getTokenAllowance(
     publicClient: publicClient ?? smartAccountClient.publicClient,
     token: token,
     owner: accountAddress,
     spender: paymasterAddress,
   );
+  await Future.wait<void>([preparedFuture, allowanceFuture]);
+
+  final prepared = await preparedFuture;
+  final currentAllowance = await allowanceFuture;
+  final initialUserOp = prepared.userOp;
+  final authorization = prepared.authorization;
+
+  final maxCostInToken = estimateTokenCost(quote: quote, userOp: initialUserOp);
   // Approve exactly the max cost (not unlimited) when the allowance is short.
   final approvalInjected = currentAllowance < maxCostInToken;
   final finalCalls = approvalInjected

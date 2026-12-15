@@ -1,12 +1,14 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:web3dart/web3dart.dart';
-
+import '../types/address.dart';
 import '../types/hex.dart';
 import '../types/typed_data.dart';
 import 'abi_type.dart';
-import 'encoding.dart';
+import 'keccak.dart';
+
+final BigInt _mask32 = BigInt.from(0xFFFFFFFF);
+final BigInt _two256 = BigInt.one << 256;
 
 /// Computes the EIP-191 personal message hash of UTF-8 text.
 ///
@@ -33,14 +35,13 @@ String hashMessage(String message) => hashMessageBytes(utf8.encode(message));
 /// ```dart
 /// final hash = hashMessageBytes(Hex.decode(userOpHash));
 /// ```
-String hashMessageBytes(List<int> message) => Hex.fromBytes(
-      keccak256(
-        Uint8List.fromList([
-          ...utf8.encode('\x19Ethereum Signed Message:\n${message.length}'),
-          ...message,
-        ]),
-      ),
-    );
+String hashMessageBytes(List<int> message) {
+  final prefix = utf8.encode('\x19Ethereum Signed Message:\n${message.length}');
+  final buffer = Uint8List(prefix.length + message.length)
+    ..setRange(0, prefix.length, prefix)
+    ..setRange(prefix.length, prefix.length + message.length, message);
+  return Hex.fromBytes(fastKeccak256(buffer));
+}
 
 /// Computes the EIP-712 typed data hash.
 ///
@@ -57,27 +58,30 @@ String hashMessageBytes(List<int> message) => Hex.fromBytes(
 /// final hash = hashTypedData(typedData);
 /// ```
 String hashTypedData(TypedData typedData) {
-  final domainSeparator = computeDomainSeparator(typedData.domain);
-  final structHash = hashStruct(
+  final domainSeparator = _computeDomainSeparatorBytes(typedData.domain);
+  final structHash = _hashStructBytes(
     typedData.primaryType,
     typedData.message,
     typedData.types,
   );
 
-  final preImage = Hex.concat([
-    '0x1901',
-    Hex.strip0x(domainSeparator),
-    Hex.strip0x(structHash),
-  ]);
+  final preImage = Uint8List(66)
+    ..[0] = 0x19
+    ..[1] = 0x01
+    ..setRange(2, 34, domainSeparator)
+    ..setRange(34, 66, structHash);
 
-  return Hex.fromBytes(keccak256(Hex.decode(preImage)));
+  return Hex.fromBytes(fastKeccak256(preImage));
 }
 
 /// Computes the EIP-712 domain separator.
 ///
 /// The domain separator is computed by hashing the EIP712Domain struct
 /// with only the fields that are present in the domain.
-String computeDomainSeparator(TypedDataDomain domain) {
+String computeDomainSeparator(TypedDataDomain domain) =>
+    Hex.fromBytes(_computeDomainSeparatorBytes(domain));
+
+Uint8List _computeDomainSeparatorBytes(TypedDataDomain domain) {
   final values = <String, Object?>{
     'name': domain.name,
     'version': domain.version,
@@ -89,7 +93,7 @@ String computeDomainSeparator(TypedDataDomain domain) {
     for (final field in _domainFields)
       if (values.containsKey(field.name)) field,
   ];
-  return hashStruct('EIP712Domain', values, {'EIP712Domain': fields});
+  return _hashStructBytes('EIP712Domain', values, {'EIP712Domain': fields});
 }
 
 const _domainFields = [
@@ -107,20 +111,34 @@ String hashStruct(
   String primaryType,
   Map<String, dynamic> data,
   Map<String, List<TypedDataField>> types,
-) {
-  final typeHash = _computeTypeHash(primaryType, types);
-  final encodedData = _encodeData(primaryType, data, types);
+) =>
+    Hex.fromBytes(_hashStructBytes(primaryType, data, types));
 
-  final combined = Hex.concat([typeHash, encodedData]);
-  return Hex.fromBytes(keccak256(Hex.decode(combined)));
-}
-
-String _computeTypeHash(
+Uint8List _hashStructBytes(
   String primaryType,
+  Map<String, dynamic> data,
   Map<String, List<TypedDataField>> types,
 ) {
-  final typeString = _encodeType(primaryType, types);
-  return Hex.fromBytes(keccak256(Uint8List.fromList(typeString.codeUnits)));
+  final fields = types[primaryType];
+  if (fields == null) {
+    throw ArgumentError('Type $primaryType not found in types');
+  }
+
+  final typeHash = fastKeccak256Utf8(_encodeType(primaryType, types));
+  final buffer = Uint8List((1 + fields.length) * 32)..setRange(0, 32, typeHash);
+
+  for (var i = 0; i < fields.length; i++) {
+    final field = fields[i];
+    _encodeValueInto(
+      field.type,
+      data[field.name],
+      types,
+      buffer,
+      (i + 1) * 32,
+    );
+  }
+
+  return fastKeccak256(buffer);
 }
 
 /// Encodes the type string for a struct, including referenced types.
@@ -182,73 +200,149 @@ String _getBaseType(String type) {
   return type;
 }
 
-String _encodeData(
-  String typeName,
-  Map<String, dynamic> data,
-  Map<String, List<TypedDataField>> types,
-) {
-  final fields = types[typeName];
-  if (fields == null) {
-    throw ArgumentError('Type $typeName not found in types');
-  }
-
-  final encodedParts = <String>[];
-
-  for (final field in fields) {
-    final value = data[field.name];
-    encodedParts.add(_encodeValue(field.type, value, types));
-  }
-
-  return Hex.concat(encodedParts);
-}
-
-String _encodeValue(
+void _encodeValueInto(
   String type,
   dynamic value,
   Map<String, List<TypedDataField>> types,
+  Uint8List out,
+  int offset,
 ) {
   if (type.endsWith('[]')) {
     final baseType = type.substring(0, type.length - 2);
     final array = value as List<dynamic>;
-    final encodedElements = array.map((e) => _encodeValue(baseType, e, types));
-    final combined = Hex.concat(encodedElements.toList());
-    return Hex.fromBytes(keccak256(Hex.decode(combined)));
+    final elemBuffer = Uint8List(array.length * 32);
+    for (var i = 0; i < array.length; i++) {
+      _encodeValueInto(baseType, array[i], types, elemBuffer, i * 32);
+    }
+    out.setRange(offset, offset + 32, fastKeccak256(elemBuffer));
+    return;
   }
 
   if (types.containsKey(type)) {
-    return hashStruct(type, value as Map<String, dynamic>, types);
+    out.setRange(
+      offset,
+      offset + 32,
+      _hashStructBytes(type, value as Map<String, dynamic>, types),
+    );
+    return;
   }
 
-  return _encodePrimitive(type, value);
+  _encodePrimitiveInto(type, value, out, offset);
 }
 
-/// Encodes a non-struct, non-array value.
+/// Encodes a non-struct, non-array value into a 32-byte word at `out[offset]`.
 ///
-/// `bytes` and `string` are hashed; every atomic type is encoded as
-/// `abi.encode(value)`, which range-checks integers and sign-extends `intN`.
-/// `bytesN` values shorter than N bytes are right-padded with zeros (kept from
-/// earlier releases; viem rejects them).
-String _encodePrimitive(String type, dynamic value) {
+/// `bytes` and `string` are hashed; every atomic type is encoded as a 32-byte
+/// ABI word, range-checking integers and sign-extending negative `intN`.
+/// `bytesN` string values shorter than N bytes are right-padded with zeros
+/// (kept from earlier releases; viem rejects them).
+void _encodePrimitiveInto(
+  String type,
+  dynamic value,
+  Uint8List out,
+  int offset,
+) {
   if (type == 'bytes') {
-    return Hex.fromBytes(keccak256(Hex.decode(value as String)));
+    final bytes = value is Uint8List ? value : Hex.decode(value as String);
+    out.setRange(offset, offset + 32, fastKeccak256(bytes));
+    return;
   }
   if (type == 'string') {
-    return _hashString(value as String);
+    out.setRange(offset, offset + 32, fastKeccak256Utf8(value as String));
+    return;
   }
-  // Checked here, not left to AbiEncoder: EIP-712 has no tuple or fixed-size
-  // array field types, which abi.encode would accept.
+
+  // Checked here: EIP-712 has no tuple or fixed-size array field types.
   final match = atomicAbiType.firstMatch(type);
   if (match == null) {
     throw ArgumentError('Unsupported type: $type');
   }
+
+  if (type == 'address') {
+    final addr = value is EthereumAddress
+        ? value
+        : EthereumAddress.fromHex(value.toString());
+    out.setRange(offset + 12, offset + 32, addr.value);
+    return;
+  }
+
+  if (type == 'bool') {
+    if (value as bool) {
+      out[offset + 31] = 1;
+    }
+    return;
+  }
+
   final bytesSize = match.group(2);
-  final encodable = bytesSize != null && value is String
-      ? Hex.padRight(value, int.parse(bytesSize))
-      : value;
-  return AbiEncoder.encodeParameters([type], [encodable]);
+  if (bytesSize != null) {
+    final n = int.parse(bytesSize);
+    final Uint8List bytes;
+    if (value is String) {
+      final clean = Hex.strip0x(value);
+      if (clean.length > n * 2) {
+        throw ArgumentError(
+          'Invalid bytes$n length: expected $n, got ${(clean.length + 1) ~/ 2}',
+        );
+      }
+      bytes = clean.length.isOdd
+          ? Hex.decode(Hex.padRight(value, n))
+          : Hex.decode(value);
+    } else if (value is Uint8List) {
+      if (value.length != n) {
+        throw ArgumentError(
+          'Invalid bytes$n length: expected $n, got ${value.length}',
+        );
+      }
+      bytes = value;
+    } else if (value is List<int>) {
+      if (value.length != n) {
+        throw ArgumentError(
+          'Invalid bytes$n length: expected $n, got ${value.length}',
+        );
+      }
+      bytes = Uint8List.fromList(value);
+    } else {
+      bytes = Hex.decode(value.toString());
+      if (bytes.length != n) {
+        throw ArgumentError(
+          'Invalid bytes$n length: expected $n, got ${bytes.length}',
+        );
+      }
+    }
+    out.setRange(offset, offset + bytes.length, bytes);
+    return;
+  }
+
+  // uint* / int*
+  final number = switch (value) {
+    final BigInt v => v,
+    final int v => BigInt.from(v),
+    _ => BigInt.parse(value.toString()),
+  };
+  final signed = type.startsWith('int');
+  final widthText = match.group(3);
+  final bits = widthText == null ? 256 : int.parse(widthText);
+  final min = signed ? -(BigInt.one << (bits - 1)) : BigInt.zero;
+  final maxExclusive = BigInt.one << (signed ? bits - 1 : bits);
+  if (number < min || number >= maxExclusive) {
+    throw ArgumentError.value(number, type, 'out of range for $type');
+  }
+
+  if (number == BigInt.zero) return;
+  final unsigned = number.isNegative ? _two256 + number : number;
+  _writeUint256BigEndian(out, offset, unsigned);
 }
 
-String _hashString(String value) {
-  final bytes = Uint8List.fromList(utf8.encode(value));
-  return Hex.fromBytes(keccak256(bytes));
+void _writeUint256BigEndian(Uint8List out, int offset, BigInt value) {
+  var v = value;
+  var pos = offset + 32;
+  while (v > BigInt.zero) {
+    pos -= 4;
+    final chunk = (v & _mask32).toInt();
+    out[pos] = (chunk >>> 24) & 0xff;
+    out[pos + 1] = (chunk >>> 16) & 0xff;
+    out[pos + 2] = (chunk >>> 8) & 0xff;
+    out[pos + 3] = chunk & 0xff;
+    v >>= 32;
+  }
 }

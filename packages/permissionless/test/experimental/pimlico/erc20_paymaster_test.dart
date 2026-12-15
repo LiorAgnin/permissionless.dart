@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
@@ -495,6 +496,119 @@ void main() {
         ),
         throwsArgumentError,
       );
+    });
+
+    test('overlaps getTokenAllowance with prepareUserOperationWithAuth',
+        () async {
+      final stubStarted = Completer<void>();
+      final allowanceStarted = Completer<void>();
+      final release = Completer<void>();
+
+      void checkBothStarted() {
+        if (stubStarted.isCompleted &&
+            allowanceStarted.isCompleted &&
+            !release.isCompleted) {
+          release.complete();
+        }
+      }
+
+      final publicClient = PublicClient(
+        rpcClient: JsonRpcClient(
+          url: Uri.parse('http://localhost:8545'),
+          httpClient: MockClient((request) async {
+            final body = jsonDecode(request.body) as Map<String, dynamic>;
+            final method = body['method'] as String;
+            if (method == 'eth_call') {
+              final tx =
+                  (body['params'] as List<dynamic>)[0] as Map<String, dynamic>;
+              if ((tx['to'] as String).toLowerCase() ==
+                  token.hex.toLowerCase()) {
+                if (!allowanceStarted.isCompleted) {
+                  allowanceStarted.complete();
+                }
+                checkBothStarted();
+                await release.future;
+              }
+            }
+            final result = switch (method) {
+              'eth_getCode' => '0x6080604052',
+              'eth_call' =>
+                '0x0000000000000000000000000000000000000000000000000000000000000000',
+              _ => null,
+            };
+            return http.Response(
+              jsonEncode(
+                {'jsonrpc': '2.0', 'id': body['id'], 'result': result},
+              ),
+              200,
+            );
+          }),
+        ),
+      );
+
+      final paymasterClient = createPaymasterClient(
+        url: 'http://localhost:3001/rpc',
+        httpClient: MockClient((request) async {
+          final body = jsonDecode(request.body) as Map<String, dynamic>;
+          final method = body['method'] as String;
+          if (method == 'pm_getPaymasterStubData') {
+            if (!stubStarted.isCompleted) {
+              stubStarted.complete();
+            }
+            checkBothStarted();
+            await release.future;
+          }
+          final result = switch (method) {
+            'pm_getPaymasterStubData' => {
+                'paymaster': '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                'paymasterData': '0xabcdef0123456789',
+                'paymasterVerificationGasLimit': '0xc350',
+                'paymasterPostOpGasLimit': '0x4e20',
+                'isFinal': false,
+              },
+            'pm_getPaymasterData' => {
+                'paymaster': '0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                'paymasterData': '0xfedcba9876543210',
+                'paymasterVerificationGasLimit': '0xc350',
+                'paymasterPostOpGasLimit': '0x4e20',
+              },
+            _ => null,
+          };
+          return http.Response(
+            jsonEncode({'jsonrpc': '2.0', 'id': body['id'], 'result': result}),
+            200,
+          );
+        }),
+      );
+
+      final account = createSafeSmartAccount(
+        owners: [PrivateKeyOwner(testPrivateKey)],
+        chainId: BigInt.from(11155111),
+        address: recipient,
+      );
+      final client = SmartAccountClient(
+        account: account,
+        bundler: createBundlerClient(
+          url: 'http://localhost:3000/rpc',
+          entryPoint: EntryPointAddresses.v07,
+          httpClient: createBundlerMock(),
+        ),
+        paymaster: paymasterClient,
+        publicClient: publicClient,
+      );
+
+      final result = await prepareUserOperationForErc20Paymaster(
+        smartAccountClient: client,
+        pimlicoClient: createPimlico(),
+        publicClient: publicClient,
+        token: token,
+        calls: [call],
+        maxFeePerGas: BigInt.from(1000000000),
+        maxPriorityFeePerGas: BigInt.from(1000000000),
+      );
+
+      expect(release.isCompleted, isTrue);
+      expect(result.approvalInjected, isTrue);
     });
   });
 

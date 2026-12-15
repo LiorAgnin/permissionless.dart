@@ -1,12 +1,11 @@
 import 'dart:typed_data';
 
-import 'package:web3dart/web3dart.dart' show keccak256;
-
 import '../../types/address.dart';
 import '../../types/hex.dart';
 import '../../types/user_operation.dart';
 import '../../utils/encoding.dart';
 import '../../utils/erc7579.dart';
+import '../../utils/keccak.dart';
 import '../../utils/sort_addresses.dart';
 import 'multisend.dart';
 import 'safe_abi.dart';
@@ -247,7 +246,7 @@ String safe7579InitHash(Safe7579InitData initData) {
     ),
     4,
   );
-  return Hex.fromBytes(keccak256(Hex.decode(encoded)));
+  return Hex.fromBytes(fastKeccak256(Hex.decode(encoded)));
 }
 
 /// Decodes `executeUserOpWithErrorString`, unpacking the MultiSend payload

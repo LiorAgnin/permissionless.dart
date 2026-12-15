@@ -1,12 +1,17 @@
-import 'package:web3dart/web3dart.dart' show keccak256;
+import 'dart:typed_data';
 
 import '../types/address.dart';
+import '../types/eip7702.dart';
 import '../types/hex.dart';
 import '../types/typed_data.dart';
 import '../types/user_operation.dart';
-import 'encoding.dart';
+import 'keccak.dart';
 import 'message_hash.dart';
 import 'packed_user_operation.dart';
+
+final BigInt _mask32 = BigInt.from(0xFFFFFFFF);
+final Uint8List _emptyBytes = Uint8List(0);
+final Uint8List _emptyKeccak = fastKeccak256(_emptyBytes);
 
 /// Computes the hash the EntryPoint assigns to a UserOperation
 /// (`EntryPoint.getUserOpHash`), mirroring viem `getUserOperationHash`:
@@ -106,42 +111,147 @@ TypedData getUserOperationTypedData({
       },
     );
 
-String _keccakHex(String data) => Hex.fromBytes(keccak256(Hex.decode(data)));
+Uint8List _decodeOptionalHex(String? data) {
+  if (data == null || data == '0x' || data.isEmpty) return _emptyBytes;
+  return Hex.decode(data);
+}
+
+Uint8List _keccakHexBytes(String data) {
+  if (data == '0x' || data.isEmpty) return _emptyKeccak;
+  return fastKeccak256(Hex.decode(data));
+}
 
 String _outerHash(
-  String packed,
+  Uint8List packed,
   EthereumAddress entryPoint,
   BigInt chainId,
-) =>
-    _keccakHex(
-      Hex.concat([
-        _keccakHex(packed),
-        AbiEncoder.encodeAddress(entryPoint),
-        AbiEncoder.encodeUint256(chainId),
-      ]),
+) {
+  final buffer = Uint8List(96)
+    ..setRange(0, 32, fastKeccak256(packed))
+    ..setRange(44, 64, entryPoint.value);
+  _writeUint(buffer, 64, 32, chainId);
+  return Hex.fromBytes(fastKeccak256(buffer));
+}
+
+Uint8List _packV06(UserOperationV06 op) {
+  final buffer = Uint8List(320)..setRange(12, 32, op.sender.value);
+  _writeUint(buffer, 32, 32, op.nonce);
+  buffer
+    ..setRange(64, 96, _keccakHexBytes(op.initCode))
+    ..setRange(96, 128, _keccakHexBytes(op.callData));
+  _writeUint(buffer, 128, 32, op.callGasLimit);
+  _writeUint(buffer, 160, 32, op.verificationGasLimit);
+  _writeUint(buffer, 192, 32, op.preVerificationGas);
+  _writeUint(buffer, 224, 32, op.maxFeePerGas);
+  _writeUint(buffer, 256, 32, op.maxPriorityFeePerGas);
+  buffer.setRange(288, 320, _keccakHexBytes(op.paymasterAndData));
+  return buffer;
+}
+
+Uint8List _packV07(UserOperationV07 op, EthereumAddress? delegation) {
+  final buffer = Uint8List(256)..setRange(12, 32, op.sender.value);
+  _writeUint(buffer, 32, 32, op.nonce);
+  buffer
+    ..setRange(64, 96, _initCodeHashV07(op, delegation))
+    ..setRange(96, 128, _keccakHexBytes(op.callData));
+  _writeUint(
+    buffer,
+    128,
+    16,
+    op.verificationGasLimit,
+    name: 'verificationGasLimit',
+  );
+  _writeUint(buffer, 144, 16, op.callGasLimit, name: 'callGasLimit');
+  _writeUint(buffer, 160, 32, op.preVerificationGas);
+  _writeUint(
+    buffer,
+    192,
+    16,
+    op.maxPriorityFeePerGas,
+    name: 'maxPriorityFeePerGas',
+  );
+  _writeUint(buffer, 208, 16, op.maxFeePerGas, name: 'maxFeePerGas');
+  buffer.setRange(224, 256, _paymasterAndDataHashV07(op));
+  return buffer;
+}
+
+Uint8List _initCodeHashV07(
+  UserOperationV07 op,
+  EthereumAddress? delegation,
+) {
+  final factory = op.factory;
+  if (factory == null) return _emptyKeccak;
+
+  if (isEip7702FactoryMarker(factory)) {
+    if (delegation == null) {
+      return fastKeccak256(eip7702FactoryMarkerAddress.value);
+    }
+    final data = _decodeOptionalHex(op.factoryData);
+    if (data.isEmpty) return fastKeccak256(delegation.value);
+    final buffer = Uint8List(20 + data.length)
+      ..setRange(0, 20, delegation.value)
+      ..setRange(20, 20 + data.length, data);
+    return fastKeccak256(buffer);
+  }
+
+  final data = _decodeOptionalHex(op.factoryData);
+  if (data.isEmpty) return fastKeccak256(factory.value);
+  final buffer = Uint8List(20 + data.length)
+    ..setRange(0, 20, factory.value)
+    ..setRange(20, 20 + data.length, data);
+  return fastKeccak256(buffer);
+}
+
+Uint8List _paymasterAndDataHashV07(UserOperationV07 op) {
+  final paymaster = op.paymaster;
+  if (paymaster == null) return _emptyKeccak;
+
+  final pmData = _decodeOptionalHex(op.paymasterData);
+  final buffer = Uint8List(52 + pmData.length)
+    ..setRange(0, 20, paymaster.value);
+  _writeUint(
+    buffer,
+    20,
+    16,
+    op.paymasterVerificationGasLimit ?? BigInt.zero,
+    name: 'paymasterVerificationGasLimit',
+  );
+  _writeUint(
+    buffer,
+    36,
+    16,
+    op.paymasterPostOpGasLimit ?? BigInt.zero,
+    name: 'paymasterPostOpGasLimit',
+  );
+  if (pmData.isNotEmpty) {
+    buffer.setRange(52, 52 + pmData.length, pmData);
+  }
+  return fastKeccak256(buffer);
+}
+
+void _writeUint(
+  Uint8List out,
+  int offset,
+  int byteLength,
+  BigInt value, {
+  String? name,
+}) {
+  if (value.isNegative || value.bitLength > byteLength * 8) {
+    throw ArgumentError.value(
+      value,
+      name ?? 'value',
+      'must fit in uint${byteLength * 8} (0 <= value < 2^${byteLength * 8})',
     );
-
-String _packV06(UserOperationV06 op) => Hex.concat([
-      AbiEncoder.encodeAddress(op.sender),
-      AbiEncoder.encodeUint256(op.nonce),
-      _keccakHex(op.initCode),
-      _keccakHex(op.callData),
-      AbiEncoder.encodeUint256(op.callGasLimit),
-      AbiEncoder.encodeUint256(op.verificationGasLimit),
-      AbiEncoder.encodeUint256(op.preVerificationGas),
-      AbiEncoder.encodeUint256(op.maxFeePerGas),
-      AbiEncoder.encodeUint256(op.maxPriorityFeePerGas),
-      _keccakHex(op.paymasterAndData),
-    ]);
-
-String _packV07(UserOperationV07 op, EthereumAddress? delegation) =>
-    Hex.concat([
-      AbiEncoder.encodeAddress(op.sender),
-      AbiEncoder.encodeUint256(op.nonce),
-      _keccakHex(getInitCode(op, delegationAddress: delegation)),
-      _keccakHex(op.callData),
-      getAccountGasLimits(op),
-      AbiEncoder.encodeUint256(op.preVerificationGas),
-      getGasFees(op),
-      _keccakHex(getPaymasterAndData(op)),
-    ]);
+  }
+  var v = value;
+  var pos = offset + byteLength;
+  while (v > BigInt.zero) {
+    pos -= 4;
+    final chunk = (v & _mask32).toInt();
+    out[pos] = (chunk >>> 24) & 0xff;
+    out[pos + 1] = (chunk >>> 16) & 0xff;
+    out[pos + 2] = (chunk >>> 8) & 0xff;
+    out[pos + 3] = chunk & 0xff;
+    v >>= 32;
+  }
+}

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -914,6 +915,157 @@ void main() {
           expect(userOpJson.containsKey('eip7702Auth'), isFalse);
         }
       });
+
+      test('EIP-7702 prepare makes only one eth_getCode call', () async {
+        final eip7702Account = createEip7702SimpleSmartAccount(
+          owner: PrivateKeyEip7702Owner(testPrivateKey),
+          chainId: BigInt.from(11155111),
+        );
+        final delegatedCode =
+            '0xef0100${eip7702Account.accountLogicAddress.hex.substring(2)}';
+        const otherDelegatedCode =
+            '0xef01009999999999999999999999999999999999999999';
+
+        for (final (label, code, expectAuth, expectFactoryMarker) in [
+          ('undeployed EOA', '0x', true, true),
+          ('already delegated', delegatedCode, false, false),
+          ('re-delegation to new logic', otherDelegatedCode, true, false),
+        ]) {
+          var getCodeCalls = 0;
+          final publicClient = PublicClient(
+            rpcClient: JsonRpcClient(
+              url: Uri.parse('http://localhost:8545'),
+              httpClient: MockClient((request) async {
+                final body = jsonDecode(request.body) as Map<String, dynamic>;
+                final method = body['method'] as String;
+                if (method == 'eth_getCode') getCodeCalls++;
+                final result = switch (method) {
+                  'eth_getCode' => code,
+                  'eth_getTransactionCount' => '0x2',
+                  'eth_call' => '0x${'0' * 64}',
+                  _ => null,
+                };
+                return http.Response(
+                  jsonEncode({
+                    'jsonrpc': '2.0',
+                    'id': body['id'],
+                    'result': result,
+                  }),
+                  200,
+                );
+              }),
+            ),
+          );
+          final client = SmartAccountClient(
+            account: createEip7702SimpleSmartAccount(
+              owner: PrivateKeyEip7702Owner(testPrivateKey),
+              chainId: BigInt.from(11155111),
+              publicClient: publicClient,
+            ),
+            bundler: createBundlerClient(
+              url: 'http://localhost:3000/rpc',
+              entryPoint: EntryPointAddresses.v08,
+              httpClient: createBundlerMock(),
+            ),
+            publicClient: publicClient,
+          );
+
+          final prepared = await client.prepareUserOperationWithAuth(
+            calls: [call],
+            maxFeePerGas: BigInt.from(1000000000),
+            maxPriorityFeePerGas: BigInt.from(1000000000),
+          );
+
+          expect(getCodeCalls, equals(1), reason: label);
+          expect(
+            prepared.needsAuthorization,
+            equals(expectAuth),
+            reason: label,
+          );
+          expect(
+            isEip7702FactoryMarker(prepared.userOp.factory),
+            equals(expectFactoryMarker),
+            reason: label,
+          );
+        }
+      });
+
+      test('runs eth_getCode, getNonce, and fee calls concurrently', () async {
+        final getCodeStarted = Completer<void>();
+        final getNonceStarted = Completer<void>();
+        final gasPriceStarted = Completer<void>();
+        final release = Completer<void>();
+
+        void checkAllStarted() {
+          if (getCodeStarted.isCompleted &&
+              getNonceStarted.isCompleted &&
+              gasPriceStarted.isCompleted &&
+              !release.isCompleted) {
+            release.complete();
+          }
+        }
+
+        final publicClient = PublicClient(
+          rpcClient: JsonRpcClient(
+            url: Uri.parse('http://localhost:8545'),
+            httpClient: MockClient((request) async {
+              final body = jsonDecode(request.body) as Map<String, dynamic>;
+              final method = body['method'] as String;
+
+              if (method == 'eth_getCode' && !getCodeStarted.isCompleted) {
+                getCodeStarted.complete();
+              } else if (method == 'eth_call' && !getNonceStarted.isCompleted) {
+                getNonceStarted.complete();
+              } else if (method == 'eth_gasPrice' &&
+                  !gasPriceStarted.isCompleted) {
+                gasPriceStarted.complete();
+              }
+              checkAllStarted();
+
+              if (method == 'eth_getCode' ||
+                  method == 'eth_call' ||
+                  method == 'eth_gasPrice') {
+                await release.future;
+              }
+
+              final result = switch (method) {
+                'eth_getCode' => '0x6080604052',
+                'eth_call' => '0x${'0' * 63}5',
+                'eth_gasPrice' => '0x3e8', // 1000
+                'eth_maxPriorityFeePerGas' => '0x64', // 100
+                _ => null,
+              };
+              return http.Response(
+                jsonEncode({
+                  'jsonrpc': '2.0',
+                  'id': body['id'],
+                  'result': result,
+                }),
+                200,
+              );
+            }),
+          ),
+        );
+
+        final client = SmartAccountClient(
+          account: account,
+          bundler: createBundlerClient(
+            url: 'http://localhost:3000/rpc',
+            entryPoint: EntryPointAddresses.v07,
+            httpClient: createBundlerMock(),
+          ),
+          publicClient: publicClient,
+        );
+
+        final prepared = await client.prepareUserOperationWithAuth(
+          calls: [call],
+        );
+
+        expect(release.isCompleted, isTrue);
+        expect(prepared.userOp.nonce, equals(BigInt.from(5)));
+        expect(prepared.userOp.maxFeePerGas, equals(BigInt.from(2000)));
+        expect(prepared.userOp.maxPriorityFeePerGas, equals(BigInt.from(200)));
+      });
     });
 
     group('signUserOperation', () {
@@ -1370,6 +1522,111 @@ void main() {
         ethCalls.single['to'].toString().toLowerCase(),
         EntryPointAddresses.v06.hex,
       );
+    });
+
+    test('runs eth_getCode, getNonce, and fee calls concurrently', () async {
+      final getCodeStarted = Completer<void>();
+      final getNonceStarted = Completer<void>();
+      final gasPriceStarted = Completer<void>();
+      final release = Completer<void>();
+
+      void checkAllStarted() {
+        if (getCodeStarted.isCompleted &&
+            getNonceStarted.isCompleted &&
+            gasPriceStarted.isCompleted &&
+            !release.isCompleted) {
+          release.complete();
+        }
+      }
+
+      final publicClient = PublicClient(
+        rpcClient: JsonRpcClient(
+          url: Uri.parse('http://localhost:8545'),
+          httpClient: MockClient((request) async {
+            final body = jsonDecode(request.body) as Map<String, dynamic>;
+            final method = body['method'] as String;
+
+            if (method == 'eth_getCode' && !getCodeStarted.isCompleted) {
+              getCodeStarted.complete();
+            } else if (method == 'eth_call' && !getNonceStarted.isCompleted) {
+              getNonceStarted.complete();
+            } else if (method == 'eth_gasPrice' &&
+                !gasPriceStarted.isCompleted) {
+              gasPriceStarted.complete();
+            }
+            checkAllStarted();
+
+            if (method == 'eth_getCode' ||
+                method == 'eth_call' ||
+                method == 'eth_gasPrice') {
+              await release.future;
+            }
+
+            final result = switch (method) {
+              'eth_getCode' => '0x6080604052',
+              'eth_call' => '0x${'0' * 63}9',
+              'eth_gasPrice' => '0x3e8', // 1000
+              'eth_maxPriorityFeePerGas' => '0x64', // 100
+              _ => null,
+            };
+            return http.Response(
+              jsonEncode(
+                {'jsonrpc': '2.0', 'id': body['id'], 'result': result},
+              ),
+              200,
+            );
+          }),
+        ),
+      );
+      final account = createSimpleSmartAccount(
+        owner: PrivateKeyOwner(
+          '0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80',
+        ),
+        chainId: BigInt.one,
+        entryPointVersion: EntryPointVersion.v06,
+        address: EthereumAddress.fromHex(
+          '0x1234567890123456789012345678901234567890',
+        ),
+      );
+      final client = SmartAccountClient(
+        account: account,
+        bundler: createBundlerClient(
+          url: 'http://localhost:3000/rpc',
+          entryPoint: EntryPointAddresses.v06,
+          httpClient: MockClient((request) async {
+            final body = jsonDecode(request.body) as Map<String, dynamic>;
+            return http.Response(
+              jsonEncode({
+                'jsonrpc': '2.0',
+                'id': body['id'],
+                'result': {
+                  'preVerificationGas': '0x5208',
+                  'verificationGasLimit': '0x186a0',
+                  'callGasLimit': '0x186a0',
+                },
+              }),
+              200,
+            );
+          }),
+        ),
+        publicClient: publicClient,
+      );
+
+      final userOp = await client.prepareUserOperationV06(
+        calls: [
+          Call(
+            to: EthereumAddress.fromHex(
+              '0x2222222222222222222222222222222222222222',
+            ),
+            value: BigInt.one,
+          ),
+        ],
+      );
+
+      expect(release.isCompleted, isTrue);
+      expect(userOp.nonce, equals(BigInt.from(9)));
+      expect(userOp.maxFeePerGas, equals(BigInt.from(2000)));
+      expect(userOp.maxPriorityFeePerGas, equals(BigInt.from(200)));
     });
 
     test('a deploying op uses encodeCallsForDeployment like v0.7', () async {

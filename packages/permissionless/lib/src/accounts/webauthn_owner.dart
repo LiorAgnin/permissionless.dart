@@ -1,10 +1,9 @@
 import 'dart:typed_data';
 
-import 'package:web3dart/web3dart.dart' show keccak256;
-
 import '../types/address.dart';
 import '../types/hex.dart';
 import '../types/typed_data.dart';
+import '../utils/keccak.dart';
 import 'account_owner.dart';
 
 /// Raw P256 signature data from WebAuthn signing.
@@ -101,7 +100,7 @@ abstract class WebAuthnAccountOwner implements AccountOwner {
   /// **Note:** This address cannot receive funds or sign transactions directly.
   @override
   EthereumAddress get address =>
-      EthereumAddress(keccak256(Hex.decode(publicKeyHex)).sublist(12));
+      EthereumAddress(fastKeccak256(Hex.decode(publicKeyHex)).sublist(12));
 
   /// Signs a hash directly and returns raw P256 signature data.
   ///

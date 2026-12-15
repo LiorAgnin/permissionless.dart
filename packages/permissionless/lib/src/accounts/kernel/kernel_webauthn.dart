@@ -1,9 +1,8 @@
 import 'dart:typed_data';
 
-import 'package:web3dart/web3dart.dart' show keccak256;
-
 import '../../types/hex.dart';
 import '../../utils/encoding.dart';
+import '../../utils/keccak.dart';
 import '../webauthn_owner.dart';
 
 /// `abi.encode` layout the Kernel WebAuthn validator decodes a signature from.
@@ -101,6 +100,6 @@ String encodeKernelWebAuthnValidatorData({
       ['(uint256,uint256)', 'bytes32'],
       [
         [x, y],
-        keccak256(credentialId),
+        fastKeccak256(credentialId),
       ],
     );

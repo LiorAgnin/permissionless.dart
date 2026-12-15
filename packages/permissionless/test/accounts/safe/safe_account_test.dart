@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -27,6 +28,41 @@ class _TestWebAuthnOwner extends WebAuthnAccountOwner {
   @override
   Future<P256SignatureData> signP256(String hash) {
     throw UnsupportedError('test double: signP256 not implemented');
+  }
+}
+
+class _DeferredAccountOwner implements AccountOwner {
+  _DeferredAccountOwner(this._inner, this._onSignStart, this._gate);
+
+  final AccountOwner _inner;
+  final void Function() _onSignStart;
+  final Future<void> _gate;
+
+  @override
+  String get type => _inner.type;
+
+  @override
+  EthereumAddress get address => _inner.address;
+
+  @override
+  Future<String> signPersonalMessage(String hash) async {
+    _onSignStart();
+    await _gate;
+    return _inner.signPersonalMessage(hash);
+  }
+
+  @override
+  Future<String> signRawHash(String hash) async {
+    _onSignStart();
+    await _gate;
+    return _inner.signRawHash(hash);
+  }
+
+  @override
+  Future<String> signTypedData(TypedData typedData) async {
+    _onSignStart();
+    await _gate;
+    return _inner.signTypedData(typedData);
   }
 }
 
@@ -634,6 +670,53 @@ void main() {
           (await account.signUserOperation(userOpV07())).toLowerCase(),
           equals(jsSignUserOperationTwoOwners),
         );
+      });
+
+      test('signs with multiple owners concurrently while preserving order',
+          () async {
+        final owner1Started = Completer<void>();
+        final owner2Started = Completer<void>();
+        final owner1Gate = Completer<void>();
+        final owner2Gate = Completer<void>();
+
+        void checkBothStarted() {
+          if (owner1Started.isCompleted &&
+              owner2Started.isCompleted &&
+              !owner1Gate.isCompleted) {
+            // Release higher-address owner1 first, then lower-address owner2.
+            owner1Gate.complete();
+            owner2Gate.complete();
+          }
+        }
+
+        final account = createSafeSmartAccount(
+          owners: [
+            _DeferredAccountOwner(
+              PrivateKeyOwner(testPrivateKey),
+              () {
+                owner1Started.complete();
+                checkBothStarted();
+              },
+              owner1Gate.future,
+            ),
+            _DeferredAccountOwner(
+              PrivateKeyOwner(owner2Key),
+              () {
+                owner2Started.complete();
+                checkBothStarted();
+              },
+              owner2Gate.future,
+            ),
+          ],
+          chainId: BigInt.from(1),
+          address: mockAddress,
+        );
+
+        final signature = await account.signUserOperation(userOpV07());
+
+        expect(owner1Gate.isCompleted, isTrue);
+        expect(owner2Gate.isCompleted, isTrue);
+        expect(signature.toLowerCase(), equals(jsSignUserOperationTwoOwners));
       });
 
       test('signs initCode = factory when factoryData is null', () async {

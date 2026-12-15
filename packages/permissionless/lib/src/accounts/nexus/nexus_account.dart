@@ -1,7 +1,5 @@
 import 'dart:convert';
 
-import 'package:web3dart/web3dart.dart' show keccak256;
-
 import '../../clients/public/public_client.dart';
 import '../../clients/smart_account/smart_account_interface.dart';
 import '../../constants/entry_point.dart';
@@ -11,6 +9,7 @@ import '../../types/typed_data.dart';
 import '../../types/user_operation.dart';
 import '../../utils/encoding.dart';
 import '../../utils/erc7579.dart';
+import '../../utils/keccak.dart';
 import '../../utils/message_hash.dart';
 import '../../utils/sort_addresses.dart';
 import '../../utils/user_operation_hash.dart';
@@ -280,7 +279,7 @@ class NexusSmartAccount implements SmartAccount, EntryPointVersioned {
   }
 }
 
-String _keccak(String hex) => Hex.fromBytes(keccak256(Hex.decode(hex)));
+String _keccak(String hex) => Hex.fromBytes(fastKeccak256(Hex.decode(hex)));
 
 /// Creates a Nexus smart account.
 ///
